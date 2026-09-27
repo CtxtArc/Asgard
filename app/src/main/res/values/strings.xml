@@ -15,8 +15,8 @@
     <string name="back">Back</string>
     <string name="remove">Remove</string>
     <string name="close">Close</string>
-    <string name="mp3">MP3</string>
-    <string name="mp4">MP4</string>
+    <string name="mp3">Audio</string>
+    <string name="mp4">Video</string>
     <string name="extracting">Extracting...</string>
     <string name="extracting_playlist">Extracting Playlist...</string>
     <string name="wifi_only">Wi-Fi Only</string>

@@ -1,16 +1,15 @@
 package com.example.asgard
 
-import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.StreamingService
@@ -28,6 +27,8 @@ import java.util.UUID
 import okhttp3.OkHttpClient
 import okhttp3.Request as OkHttpRequest
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.sync.Mutex
 
 @Serializable
 data class StreamRepresentation(
@@ -71,7 +72,7 @@ class DownloaderViewModel : ViewModel() {
     private val _wifiOnly = MutableStateFlow(false)
     val wifiOnly: StateFlow<Boolean> = _wifiOnly
 
-    private var isProcessingQueue = false
+    private val queueMutex = Mutex()
     private var queueFile: File? = null
     private var previewJob: Job? = null
     
@@ -183,7 +184,8 @@ class DownloaderViewModel : ViewModel() {
         viewModelScope.launch(Dispatchers.IO) {
             val preview = _previewTask.value
             if (preview != null && preview.url == url && preview.isMp3 == isMp3) {
-                _downloadQueue.value = _downloadQueue.value + preview.copy(id = UUID.randomUUID().toString(), status = if (preview.isPlaylist) "Playlist Pending" else "Pending")
+                val status = if (preview.isPlaylist) "Playlist Pending" else "Pending"
+                _downloadQueue.update { it + preview.copy(id = UUID.randomUUID().toString(), status = status) }
                 _previewTask.value = null
             } else {
                 val urls = url.split("\n").map { it.trim() }.filter { it.isNotBlank() }
@@ -199,7 +201,7 @@ class DownloaderViewModel : ViewModel() {
                         status = if (isPlaylist) "Playlist Pending" else "Pending"
                     )
                 }
-                _downloadQueue.value = _downloadQueue.value + newTasks
+                _downloadQueue.update { it + newTasks }
             }
             saveQueue()
             startBackgroundService(context)
@@ -226,12 +228,12 @@ class DownloaderViewModel : ViewModel() {
     }
 
     fun removeTask(context: Context, id: String) {
-        _downloadQueue.value = _downloadQueue.value.filter { it.id != id }
+        _downloadQueue.update { queue -> queue.filter { it.id != id } }
         saveQueue()
     }
     
     fun clearHistory() {
-        _downloadQueue.value = _downloadQueue.value.filter { !it.isHistory }
+        _downloadQueue.update { queue -> queue.filter { !it.isHistory } }
         saveQueue()
     }
 
@@ -245,79 +247,84 @@ class DownloaderViewModel : ViewModel() {
     }
 
     private fun processQueue(context: Context) {
-        if (isProcessingQueue) return
-        
         viewModelScope.launch(Dispatchers.IO) {
-            isProcessingQueue = true
-            while (true) {
-                val nextTask = _downloadQueue.value.firstOrNull { 
-                    (it.status == "Pending" || it.status == "Playlist Pending") && !it.isHistory 
-                } ?: break
-                
-                if (nextTask.isPlaylist) {
-                    expandPlaylist(context, nextTask)
-                    saveQueue()
-                    continue
-                }
-
-                if (nextTask.availableStreams.isEmpty()) {
-                    updateTaskStatus(nextTask.id, "Extracting...")
-                    saveQueue()
+            if (!queueMutex.tryLock()) return@launch
+            try {
+                while (true) {
+                    val nextTask = _downloadQueue.value.firstOrNull { 
+                        (it.status == "Pending" || it.status == "Playlist Pending" || it.status == "Extracting...") && !it.isHistory 
+                    } ?: break
                     
-                    try {
-                        val service = try { NewPipe.getServiceByUrl(nextTask.url) } catch (e: Exception) { ServiceList.YouTube }
-                        val streamInfo = StreamInfo.getInfo(service, nextTask.url)
-                        
-                        val audioStreams = streamInfo.audioStreams.map { 
-                            StreamRepresentation(it.content ?: "", it.format?.suffix ?: "audio", "${it.bitrate / 1000}kbps", false)
-                        }
-                        val videoStreams = streamInfo.videoStreams.map { 
-                            StreamRepresentation(it.content ?: "", it.format?.suffix ?: "video", it.resolution ?: "unknown", true)
-                        }
-                        
-                        val allStreams = if (nextTask.isMp3) audioStreams else videoStreams + audioStreams
-
-                        updateTask(nextTask.id) { 
-                            it.copy(
-                                title = streamInfo.name,
-                                thumbnailUrl = streamInfo.thumbnails.firstOrNull()?.url,
-                                duration = streamInfo.duration,
-                                uploader = streamInfo.uploaderName,
-                                availableStreams = allStreams,
-                                status = "Pending"
-                            )
-                        }
+                    if (nextTask.isPlaylist) {
+                        expandPlaylist(context, nextTask)
                         saveQueue()
-                    } catch (e: Exception) {
-                        updateTaskStatus(nextTask.id, "Error: ${e.localizedMessage}")
-                        saveQueue()
+                        continue
                     }
-                    continue
-                }
 
-                val stream = if (nextTask.selectedStreamIndex != null) {
-                    nextTask.availableStreams.getOrNull(nextTask.selectedStreamIndex)
-                } else {
-                    if (nextTask.isMp3) {
-                        nextTask.availableStreams.firstOrNull()
+                    if (nextTask.availableStreams.isEmpty()) {
+                        updateTaskStatus(nextTask.id, "Extracting...")
+                        saveQueue()
+                        
+                        try {
+                            val service = try { NewPipe.getServiceByUrl(nextTask.url) } catch (e: Exception) { ServiceList.YouTube }
+                            val streamInfo = StreamInfo.getInfo(service, nextTask.url)
+                            
+                            val audioStreams = streamInfo.audioStreams.map { 
+                                StreamRepresentation(it.content ?: "", it.format?.suffix ?: "audio", "${it.bitrate / 1000}kbps", false)
+                            }
+                            val videoStreams = streamInfo.videoStreams.map { 
+                                StreamRepresentation(it.content ?: "", it.format?.suffix ?: "video", it.resolution ?: "unknown", true)
+                            }
+                            
+                            val allStreams = if (nextTask.isMp3) audioStreams else videoStreams + audioStreams
+
+                            updateTask(nextTask.id) { 
+                                it.copy(
+                                    title = streamInfo.name,
+                                    thumbnailUrl = streamInfo.thumbnails.firstOrNull()?.url,
+                                    duration = streamInfo.duration,
+                                    uploader = streamInfo.uploaderName,
+                                    availableStreams = allStreams,
+                                    status = "Pending"
+                                )
+                            }
+                            saveQueue()
+                        } catch (e: Exception) {
+                            updateTaskStatus(nextTask.id, "Error: ${e.localizedMessage}")
+                            saveQueue()
+                        }
+                        continue
+                    }
+
+                    // Before starting download, immediately change status to avoid double processing
+                    // (though Mutex already prevents multiple loops, this is extra safety)
+                    updateTaskStatus(nextTask.id, "Preparing...")
+
+                    val stream = if (nextTask.selectedStreamIndex != null) {
+                        nextTask.availableStreams.getOrNull(nextTask.selectedStreamIndex)
                     } else {
-                        nextTask.availableStreams.filter { it.isVideo }.firstOrNull() 
-                            ?: nextTask.availableStreams.firstOrNull()
+                        if (nextTask.isMp3) {
+                            nextTask.availableStreams.firstOrNull()
+                        } else {
+                            nextTask.availableStreams.filter { it.isVideo }.firstOrNull() 
+                                ?: nextTask.availableStreams.firstOrNull()
+                        }
                     }
-                }
 
-                if (stream != null) {
-                    val extension = if (nextTask.isMp3) "mp3" else "mp4"
-                    val fileName = sanitizeFileName("${nextTask.title}.$extension")
-                    
-                    fastDownload(context, nextTask.id, stream.content, fileName, nextTask.isMp3, nextTask.parentFolder)
-                } else {
-                    updateTaskStatus(nextTask.id, "Error: No stream selected")
-                    saveQueue()
+                    if (stream != null) {
+                        val extension = if (nextTask.isMp3) "mp3" else "mp4"
+                        val fileName = sanitizeFileName("${nextTask.title}.$extension")
+                        
+                        fastDownload(context, nextTask.id, stream.content, fileName, nextTask.isMp3, nextTask.parentFolder)
+                    } else {
+                        updateTaskStatus(nextTask.id, "Error: No stream selected")
+                        saveQueue()
+                    }
+                    delay(500) // Small delay between tasks
                 }
-                delay(1000)
+            } finally {
+                queueMutex.unlock()
             }
-            isProcessingQueue = false
         }
     }
 
@@ -325,6 +332,9 @@ class DownloaderViewModel : ViewModel() {
         val app = context.applicationContext as AsgardApp
         val client = app.okHttpClient
         
+        var createdFile: DocumentFile? = null
+        var completedSuccessfully = false
+
         try {
             updateTaskStatus(taskId, "Preparing...")
             
@@ -333,13 +343,12 @@ class DownloaderViewModel : ViewModel() {
             var targetFolder = DocumentFile.fromTreeUri(context, baseFolderUri) ?: throw Exception("Folder access lost")
             
             if (parentFolder != null) {
-                targetFolder = targetFolder.findFile(parentFolder) ?: targetFolder.createDirectory(parentFolder) ?: targetFolder
+                targetFolder = targetFolder.findFile(parentFolder) 
+                    ?: targetFolder.createDirectory(parentFolder) 
+                    ?: throw Exception("Could not create folder: $parentFolder")
             }
-            
-            targetFolder.findFile(fileName)?.delete()
-            val newFile = targetFolder.createFile(if (isMp3) "audio/mpeg" else "video/mp4", fileName) ?: throw Exception("File creation failed")
 
-            // Instead of HEAD, we do a GET with a Range to check size and range support
+            // Perform initial HTTP check before creating file on disk
             val initialResponse = withContext(Dispatchers.IO) { 
                 client.newCall(OkHttpRequest.Builder()
                     .url(url)
@@ -348,14 +357,30 @@ class DownloaderViewModel : ViewModel() {
                     .build()).execute() 
             }
             
+            if (!initialResponse.isSuccessful && initialResponse.code != 206) {
+                initialResponse.close()
+                throw Exception("HTTP ${initialResponse.code}: ${initialResponse.message}")
+            }
+
             val contentRange = initialResponse.header("Content-Range")
             val totalSize = contentRange?.substringAfterLast("/")?.toLongOrNull() ?: -1L
             val supportsRanges = initialResponse.code == 206
             initialResponse.close()
 
+            if (_downloadQueue.value.none { it.id == taskId }) {
+                throw CancellationException("Task removed from queue")
+            }
+
+            targetFolder.findFile(fileName)?.delete()
+            delay(100) // Small delay for SAF to register deletion
+            
+            val newFile = targetFolder.createFile(if (isMp3) "audio/mpeg" else "video/mp4", fileName) 
+                ?: throw Exception("File creation failed")
+            createdFile = newFile
+
             updateTaskStatus(taskId, "Downloading...")
 
-            context.contentResolver.openFileDescriptor(newFile.uri, "rw")?.use { pfd ->
+            context.contentResolver.openFileDescriptor(newFile.uri, "rwt")?.use { pfd ->
                 FileOutputStream(pfd.fileDescriptor).channel.use { channel ->
                     val downloadedBytes = AtomicLong(0)
 
@@ -375,6 +400,9 @@ class DownloaderViewModel : ViewModel() {
                                     
                                     while (chunkRetries < maxChunkRetries && !success) {
                                         try {
+                                            if (_downloadQueue.value.none { it.id == taskId }) {
+                                                throw CancellationException("Task removed from queue")
+                                            }
                                             client.newCall(OkHttpRequest.Builder()
                                                 .url(url)
                                                 .addHeader("User-Agent", USER_AGENT)
@@ -383,14 +411,13 @@ class DownloaderViewModel : ViewModel() {
                                                 if (!response.isSuccessful) throw Exception("HTTP ${response.code}")
                                                 
                                                 val stream = response.body?.byteStream() ?: return@use
-                                                val buffer = ByteArray(32768) // Smaller buffer for more frequent progress updates
+                                                val buffer = ByteArray(32768)
                                                 var read: Int
                                                 var currentPos = start
                                                 
                                                 while (stream.read(buffer).also { read = it } != -1) {
                                                     if (_downloadQueue.value.none { it.id == taskId }) {
-                                                        cancel()
-                                                        return@use
+                                                        throw CancellationException("Task removed from queue")
                                                     }
                                                     channel.write(ByteBuffer.wrap(buffer, 0, read), currentPos)
                                                     currentPos += read
@@ -402,6 +429,7 @@ class DownloaderViewModel : ViewModel() {
                                                 success = true
                                             }
                                         } catch (e: Exception) {
+                                            if (e is CancellationException) throw e
                                             chunkRetries++
                                             if (chunkRetries < maxChunkRetries) delay(1000L * chunkRetries)
                                         }
@@ -422,7 +450,9 @@ class DownloaderViewModel : ViewModel() {
                             var read: Int
                             var currentPos = 0L
                             while (stream.read(buffer).also { read = it } != -1) {
-                                if (_downloadQueue.value.none { it.id == taskId }) break
+                                if (_downloadQueue.value.none { it.id == taskId }) {
+                                    throw CancellationException("Task removed from queue")
+                                }
                                 channel.write(ByteBuffer.wrap(buffer, 0, read), currentPos)
                                 currentPos += read
                                 val total = downloadedBytes.addAndGet(read.toLong())
@@ -432,11 +462,27 @@ class DownloaderViewModel : ViewModel() {
                     }
                 }
             }
+
+            if (_downloadQueue.value.none { it.id == taskId }) {
+                throw CancellationException("Task removed from queue")
+            }
+
+            completedSuccessfully = true
             updateTask(taskId) { it.copy(status = "Completed", progress = 1f, isHistory = true) }
             saveQueue()
         } catch (e: Exception) {
-            updateTaskStatus(taskId, "Error: ${e.localizedMessage ?: "Timeout or Network issue"}")
-            saveQueue()
+            if (e !is CancellationException) {
+                updateTaskStatus(taskId, "Error: ${e.localizedMessage ?: "Timeout or Network issue"}")
+                saveQueue()
+            }
+        } finally {
+            if (!completedSuccessfully && createdFile != null) {
+                try {
+                    createdFile.delete()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
         }
     }
 
@@ -473,7 +519,7 @@ class DownloaderViewModel : ViewModel() {
                 )
             }
             
-            _downloadQueue.value = _downloadQueue.value.filter { it.id != playlistTask.id } + newTasks
+            _downloadQueue.update { queue -> queue.filter { it.id != playlistTask.id } + newTasks }
             saveQueue()
             
         } catch (e: Exception) {
@@ -487,8 +533,10 @@ class DownloaderViewModel : ViewModel() {
     }
 
     private fun updateTask(id: String, transform: (DownloadTask) -> DownloadTask) {
-        _downloadQueue.value = _downloadQueue.value.map {
-            if (it.id == id) transform(it) else it
+        _downloadQueue.update { queue ->
+            queue.map {
+                if (it.id == id) transform(it) else it
+            }
         }
     }
 }

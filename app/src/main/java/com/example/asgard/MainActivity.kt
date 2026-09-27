@@ -9,7 +9,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.StrokeCap
 
@@ -49,8 +48,12 @@ import coil.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val sharedUrlState = MutableStateFlow<String?>(null)
+    private val currentScreenState = MutableStateFlow("home")
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -63,16 +66,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         
-        val sharedText = if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
-            intent.getStringExtra(Intent.EXTRA_TEXT)
-        } else {
-            null
-        }
-        
-        val sharedUrl = sharedText?.let { text ->
-            val urlRegex = "(https?://[^\\s]+)".toRegex()
-            urlRegex.find(text)?.value
-        }
+        handleIntent(intent)
 
         setContent {
             AsgardTheme {
@@ -84,7 +78,12 @@ class MainActivity : ComponentActivity() {
                 }
 
                 var currentScreen by remember { mutableStateOf("home") }
-                var sharedUrlState by remember { mutableStateOf(sharedUrl) }
+                val sharedUrl by sharedUrlState.collectAsState()
+                val targetScreen by currentScreenState.collectAsState()
+
+                LaunchedEffect(targetScreen) {
+                    currentScreen = targetScreen
+                }
                 
                 val folderPickerLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenDocumentTree(),
@@ -126,17 +125,26 @@ class MainActivity : ComponentActivity() {
                             ),
                             navigationIcon = {
                                 if (currentScreen != "home") {
-                                    IconButton(onClick = { currentScreen = "home" }) {
+                                    IconButton(onClick = { 
+                                        currentScreen = "home"
+                                        currentScreenState.value = "home"
+                                    }) {
                                         Icon(Icons.Default.ArrowBack, contentDescription = "Back")
                                     }
                                 }
                             },
                             actions = {
                                 if (currentScreen == "home") {
-                                    IconButton(onClick = { currentScreen = "queue" }) {
+                                    IconButton(onClick = { 
+                                        currentScreen = "queue"
+                                        currentScreenState.value = "queue"
+                                    }) {
                                         Icon(Icons.Default.List, contentDescription = "Queue")
                                     }
-                                    IconButton(onClick = { currentScreen = "settings" }) {
+                                    IconButton(onClick = { 
+                                        currentScreen = "settings"
+                                        currentScreenState.value = "settings"
+                                    }) {
                                         Icon(Icons.Default.Settings, contentDescription = "Settings")
                                     }
                                 }
@@ -164,14 +172,41 @@ class MainActivity : ComponentActivity() {
                             DownloaderScreen(
                                 modifier = Modifier.padding(innerPadding),
                                 viewModel = viewModel,
-                                initialUrl = sharedUrlState ?: "",
-                                onNavigateToQueue = { currentScreen = "queue" },
-                                onUrlConsumed = { sharedUrlState = null }
+                                initialUrl = sharedUrl ?: "",
+                                onNavigateToQueue = { 
+                                    currentScreen = "queue"
+                                    currentScreenState.value = "queue"
+                                },
+                                onUrlConsumed = { sharedUrlState.value = null }
                             )
                         }
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        val sharedText = if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            intent.getStringExtra(Intent.EXTRA_TEXT)
+        } else {
+            null
+        }
+        
+        val sharedUrl = sharedText?.let { text ->
+            val urlRegex = "(https?://[^\\s]+)".toRegex()
+            urlRegex.find(text)?.value
+        }
+
+        if (sharedUrl != null) {
+            sharedUrlState.value = sharedUrl
+            currentScreenState.value = "home"
         }
     }
 }
@@ -289,7 +324,7 @@ fun DownloaderScreen(
     onUrlConsumed: () -> Unit
 ) {
     var url by remember { mutableStateOf(initialUrl) }
-    var isMp3 by remember { mutableStateOf(false) }
+    var isMp3 by remember { mutableStateOf(true) }
     val downloadQueue by viewModel.downloadQueue.collectAsState()
     val previewTask by viewModel.previewTask.collectAsState()
     val context = LocalContext.current
@@ -368,22 +403,22 @@ fun DownloaderScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Surface(
-                        onClick = { isMp3 = false },
-                        shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
-                        color = if (!isMp3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                        contentColor = if (!isMp3) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.weight(1f).height(40.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) { Text(stringResource(R.string.mp4), style = MaterialTheme.typography.labelLarge) }
-                    }
-                    Surface(
                         onClick = { isMp3 = true },
-                        shape = RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp),
-                        color = if (isMp3) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surface,
-                        contentColor = if (isMp3) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface,
+                        shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
+                        color = if (isMp3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                        contentColor = if (isMp3) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f).height(40.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) { Text(stringResource(R.string.mp3), style = MaterialTheme.typography.labelLarge) }
+                    }
+                    Surface(
+                        onClick = { isMp3 = false },
+                        shape = RoundedCornerShape(topEnd = 12.dp, bottomEnd = 12.dp),
+                        color = if (!isMp3) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surface,
+                        contentColor = if (!isMp3) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f).height(40.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) { Text(stringResource(R.string.mp4), style = MaterialTheme.typography.labelLarge) }
                     }
                 }
             }
