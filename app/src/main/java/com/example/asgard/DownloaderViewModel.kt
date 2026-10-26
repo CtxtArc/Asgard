@@ -76,7 +76,7 @@ class DownloaderViewModel : ViewModel() {
     private var queueFile: File? = null
     private var previewJob: Job? = null
     
-    private val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
+    private val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
     fun init(context: Context) {
         val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -328,7 +328,49 @@ class DownloaderViewModel : ViewModel() {
         }
     }
 
-    private suspend fun fastDownload(context: Context, taskId: String, url: String, fileName: String, isMp3: Boolean, parentFolder: String?) {
+    private suspend fun refreshStreamUrl(taskId: String): String? {
+        val task = _downloadQueue.value.firstOrNull { it.id == taskId } ?: return null
+        return try {
+            val service = try { NewPipe.getServiceByUrl(task.url) } catch (e: Exception) { ServiceList.YouTube }
+            val streamInfo = StreamInfo.getInfo(service, task.url)
+            
+            val audioStreams = streamInfo.audioStreams.map { 
+                StreamRepresentation(it.content ?: "", it.format?.suffix ?: "audio", "${it.bitrate / 1000}kbps", false)
+            }
+            val videoStreams = streamInfo.videoStreams.map { 
+                StreamRepresentation(it.content ?: "", it.format?.suffix ?: "video", it.resolution ?: "unknown", true)
+            }
+            
+            val allStreams = if (task.isMp3) audioStreams else videoStreams + audioStreams
+
+            updateTask(taskId) { 
+                it.copy(
+                    title = streamInfo.name,
+                    thumbnailUrl = streamInfo.thumbnails.firstOrNull()?.url,
+                    duration = streamInfo.duration,
+                    uploader = streamInfo.uploaderName,
+                    availableStreams = allStreams
+                )
+            }
+            saveQueue()
+
+            val selectedStream = if (task.selectedStreamIndex != null) {
+                allStreams.getOrNull(task.selectedStreamIndex)
+            } else {
+                if (task.isMp3) {
+                    allStreams.firstOrNull()
+                } else {
+                    allStreams.filter { it.isVideo }.firstOrNull() ?: allStreams.firstOrNull()
+                }
+            }
+            selectedStream?.content
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    private suspend fun fastDownload(context: Context, taskId: String, initialStreamUrl: String, fileName: String, isMp3: Boolean, parentFolder: String?) {
         val app = context.applicationContext as AsgardApp
         val client = app.okHttpClient
         
@@ -348,25 +390,6 @@ class DownloaderViewModel : ViewModel() {
                     ?: throw Exception("Could not create folder: $parentFolder")
             }
 
-            // Perform initial HTTP check before creating file on disk
-            val initialResponse = withContext(Dispatchers.IO) { 
-                client.newCall(OkHttpRequest.Builder()
-                    .url(url)
-                    .addHeader("User-Agent", USER_AGENT)
-                    .addHeader("Range", "bytes=0-0")
-                    .build()).execute() 
-            }
-            
-            if (!initialResponse.isSuccessful && initialResponse.code != 206) {
-                initialResponse.close()
-                throw Exception("HTTP ${initialResponse.code}: ${initialResponse.message}")
-            }
-
-            val contentRange = initialResponse.header("Content-Range")
-            val totalSize = contentRange?.substringAfterLast("/")?.toLongOrNull() ?: -1L
-            val supportsRanges = initialResponse.code == 206
-            initialResponse.close()
-
             if (_downloadQueue.value.none { it.id == taskId }) {
                 throw CancellationException("Task removed from queue")
             }
@@ -380,83 +403,97 @@ class DownloaderViewModel : ViewModel() {
 
             updateTaskStatus(taskId, "Downloading...")
 
+            var currentStreamUrl = initialStreamUrl
+            var currentPos = 0L
+            var totalSize = -1L
+            var downloadRetries = 0
+            val maxDownloadRetries = 3
+            var streamRefreshed = false
+
             context.contentResolver.openFileDescriptor(newFile.uri, "rwt")?.use { pfd ->
                 FileOutputStream(pfd.fileDescriptor).channel.use { channel ->
-                    val downloadedBytes = AtomicLong(0)
+                    while (downloadRetries < maxDownloadRetries && !completedSuccessfully) {
+                        try {
+                            if (_downloadQueue.value.none { it.id == taskId }) {
+                                throw CancellationException("Task removed from queue")
+                            }
 
-                    if (supportsRanges && totalSize > 2 * 1024 * 1024) {
-                        val numChunks = 2 // Reduced to 2 for better stability on YouTube
-                        val chunkSize = totalSize / numChunks
-                        
-                        coroutineScope {
-                            (0 until numChunks).map { i ->
-                                launch(Dispatchers.IO) {
-                                    val start = i * chunkSize
-                                    val end = if (i == numChunks - 1) totalSize - 1 else (i + 1) * chunkSize - 1
-                                    
-                                    var chunkRetries = 0
-                                    val maxChunkRetries = 3
-                                    var success = false
-                                    
-                                    while (chunkRetries < maxChunkRetries && !success) {
-                                        try {
-                                            if (_downloadQueue.value.none { it.id == taskId }) {
-                                                throw CancellationException("Task removed from queue")
-                                            }
-                                            client.newCall(OkHttpRequest.Builder()
-                                                .url(url)
-                                                .addHeader("User-Agent", USER_AGENT)
-                                                .addHeader("Range", "bytes=$start-$end")
-                                                .build()).execute().use { response ->
-                                                if (!response.isSuccessful) throw Exception("HTTP ${response.code}")
-                                                
-                                                val stream = response.body?.byteStream() ?: return@use
-                                                val buffer = ByteArray(32768)
-                                                var read: Int
-                                                var currentPos = start
-                                                
-                                                while (stream.read(buffer).also { read = it } != -1) {
-                                                    if (_downloadQueue.value.none { it.id == taskId }) {
-                                                        throw CancellationException("Task removed from queue")
-                                                    }
-                                                    channel.write(ByteBuffer.wrap(buffer, 0, read), currentPos)
-                                                    currentPos += read
-                                                    val total = downloadedBytes.addAndGet(read.toLong())
-                                                    if (totalSize > 0) {
-                                                        updateTask(taskId) { it.copy(progress = total.toFloat() / totalSize) }
-                                                    }
-                                                }
-                                                success = true
-                                            }
-                                        } catch (e: Exception) {
-                                            if (e is CancellationException) throw e
-                                            chunkRetries++
-                                            if (chunkRetries < maxChunkRetries) delay(1000L * chunkRetries)
-                                        }
+                            val requestBuilder = OkHttpRequest.Builder()
+                                .url(currentStreamUrl)
+                                .addHeader("User-Agent", USER_AGENT)
+                                .addHeader("Referer", "https://www.youtube.com/")
+                                .addHeader("Accept", "*/*")
+                                .addHeader("Accept-Encoding", "identity")
+                                .addHeader("Connection", "keep-alive")
+
+                            if (currentPos > 0) {
+                                requestBuilder.addHeader("Range", "bytes=$currentPos-")
+                            }
+
+                            val response = client.newCall(requestBuilder.build()).execute()
+
+                            if (response.code == 403 || response.code == 401) {
+                                response.close()
+                                if (!streamRefreshed) {
+                                    streamRefreshed = true
+                                    updateTaskStatus(taskId, "Refreshing stream...")
+                                    val freshUrl = refreshStreamUrl(taskId)
+                                    if (freshUrl != null) {
+                                        currentStreamUrl = freshUrl
+                                        downloadRetries = 0
+                                        updateTaskStatus(taskId, "Downloading...")
+                                        continue
                                     }
-                                    if (!success) throw Exception("Chunk $i failed after $maxChunkRetries retries")
+                                }
+                                throw Exception("HTTP ${response.code}: Stream expired or 403 Forbidden")
+                            }
+
+                            if (!response.isSuccessful && response.code != 206) {
+                                val code = response.code
+                                response.close()
+                                throw Exception("HTTP $code")
+                            }
+
+                            if (totalSize <= 0) {
+                                val contentRange = response.header("Content-Range")
+                                val headerTotal = contentRange?.substringAfterLast("/")?.toLongOrNull() ?: -1L
+                                totalSize = if (headerTotal > 0) headerTotal else (response.body?.contentLength() ?: -1L)
+                            }
+
+                            val stream = response.body?.byteStream() ?: throw Exception("Empty body")
+                            val buffer = ByteArray(65536)
+                            var read: Int
+
+                            channel.position(currentPos)
+
+                            response.use {
+                                while (stream.read(buffer).also { read = it } != -1) {
+                                    if (_downloadQueue.value.none { it.id == taskId }) {
+                                        throw CancellationException("Task removed from queue")
+                                    }
+                                    channel.write(ByteBuffer.wrap(buffer, 0, read), currentPos)
+                                    currentPos += read
+                                    if (totalSize > 0) {
+                                        updateTask(taskId) { it.copy(progress = currentPos.toFloat() / totalSize) }
+                                    }
                                 }
                             }
-                        }
-                    } else {
-                        client.newCall(OkHttpRequest.Builder()
-                            .url(url)
-                            .addHeader("User-Agent", USER_AGENT)
-                            .build()).execute().use { response ->
-                            if (!response.isSuccessful) throw Exception("HTTP ${response.code}")
-                            val stream = response.body?.byteStream() ?: throw Exception("Empty body")
-                            val fullTotalSize = response.body?.contentLength() ?: -1L
-                            val buffer = ByteArray(32768)
-                            var read: Int
-                            var currentPos = 0L
-                            while (stream.read(buffer).also { read = it } != -1) {
-                                if (_downloadQueue.value.none { it.id == taskId }) {
-                                    throw CancellationException("Task removed from queue")
+
+                            completedSuccessfully = true
+
+                        } catch (e: Exception) {
+                            if (e is CancellationException) throw e
+                            
+                            downloadRetries++
+                            if (downloadRetries < maxDownloadRetries) {
+                                delay(1500L * downloadRetries)
+                                if (downloadRetries >= 2 && !streamRefreshed) {
+                                    streamRefreshed = true
+                                    val freshUrl = refreshStreamUrl(taskId)
+                                    if (freshUrl != null) currentStreamUrl = freshUrl
                                 }
-                                channel.write(ByteBuffer.wrap(buffer, 0, read), currentPos)
-                                currentPos += read
-                                val total = downloadedBytes.addAndGet(read.toLong())
-                                if (fullTotalSize > 0) updateTask(taskId) { it.copy(progress = total.toFloat() / fullTotalSize) }
+                            } else {
+                                throw e
                             }
                         }
                     }
@@ -467,7 +504,10 @@ class DownloaderViewModel : ViewModel() {
                 throw CancellationException("Task removed from queue")
             }
 
-            completedSuccessfully = true
+            if (!completedSuccessfully) {
+                throw Exception("Download failed after $maxDownloadRetries attempts")
+            }
+
             updateTask(taskId) { it.copy(status = "Completed", progress = 1f, isHistory = true) }
             saveQueue()
         } catch (e: Exception) {
